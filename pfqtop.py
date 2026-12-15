@@ -8,6 +8,7 @@ Install      : sudo chmod 755 /usr/local/sbin/pfqtop
 Run          : sudo pfqtop              (root needed for actions / viewing messages / logs)
                pfqtop --readonly        (monitor only, actions disabled)
                pfqtop --once            (print a one-shot text summary and exit)
+               pfqtop --once --json --warn-deferred 100 --crit-oldest 4h   (monitoring check)
 """
 
 import argparse
@@ -25,7 +26,7 @@ import sys
 import threading
 import time
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 QUEUES = ("active", "incoming", "deferred", "hold", "maildrop")
 QFILTERS = ("all",) + QUEUES
 QCOLOR = {
@@ -104,8 +105,67 @@ def domain_of(addr):
     return addr.rsplit("@", 1)[1].lower() if "@" in addr else "(local)"
 
 
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CTRL_RUN_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+
+
+def strip_ctrl(text):
+    """Replace control characters (incl. ESC) so untrusted text can't drive the terminal."""
+    return _CTRL_RE.sub(" ", text)
+
+
 def clean_one_line(text):
-    return re.sub(r"[\x00\r\n\t]+", " ", text or "").strip()
+    return _CTRL_RUN_RE.sub(" ", text or "").strip()
+
+
+_MONTHS = {m: i for i, m in enumerate(
+    ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"), start=1)}
+_RE_TS_ISO = re.compile(
+    r"^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(?:[.,]\d+)?(Z|[+-]\d\d:?\d\d)?"
+)
+_RE_TS_SYSLOG = re.compile(r"^([A-Z][a-z]{2})\s+(\d{1,2})\s+(\d\d):(\d\d):(\d\d)\b")
+
+
+def parse_log_ts(line, now=None):
+    """Epoch seconds from a syslog ("Dec 15 14:53:09") or ISO-8601 log line prefix, else None."""
+    now = time.time() if now is None else now
+    try:
+        m = _RE_TS_ISO.match(line)
+        if m:
+            y, mo, d, h, mi, s = (int(x) for x in m.groups()[:6])
+            dt = datetime.datetime(y, mo, d, h, mi, s)
+            tz = m.group(7)
+            if tz == "Z":
+                dt = dt.replace(tzinfo=datetime.timezone.utc)
+            elif tz:
+                sign = -1 if tz[0] == "-" else 1
+                digits = tz[1:].replace(":", "")
+                off = datetime.timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
+                dt = dt.replace(tzinfo=datetime.timezone(sign * off))
+            return dt.timestamp()
+        m = _RE_TS_SYSLOG.match(line)
+        if m and m.group(1) in _MONTHS:
+            mo, d, h, mi, s = _MONTHS[m.group(1)], *(int(x) for x in m.groups()[1:])
+            year = datetime.datetime.fromtimestamp(now).year
+            ts = datetime.datetime(year, mo, d, h, mi, s).timestamp()
+            if ts > now + 86400:  # December lines read in January
+                ts = datetime.datetime(year - 1, mo, d, h, mi, s).timestamp()
+            return ts
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def parse_age(text):
+    """'90', '30m', '2h', '1d' -> seconds."""
+    units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    t = text.strip().lower()
+    try:
+        if t and t[-1] in units:
+            return int(float(t[:-1]) * units[t[-1]])
+        return int(float(t))
+    except ValueError:
+        raise argparse.ArgumentTypeError("invalid age %r (use e.g. 90, 30m, 2h, 1d)" % text)
 
 
 _REASON_SUBS = [
@@ -195,6 +255,7 @@ class Collector(threading.Thread):
     def __init__(self, interval):
         super().__init__(daemon=True)
         self.interval = interval
+        self.effective_interval = interval
         self.lock = threading.Lock()
         self.snap = None
         self.error = None
@@ -210,8 +271,16 @@ class Collector(threading.Thread):
 
     def run(self):
         while not self.stopped.is_set():
-            self.poll()
-            self.wake.wait(self.interval)
+            t0 = time.time()
+            try:
+                self.poll()
+            except Exception as e:  # keep the collector alive on malformed data
+                with self.lock:
+                    self.error = "collector: %s: %s" % (type(e).__name__, e)
+            # Back off when a poll takes a large share of the interval (huge queues).
+            took = time.time() - t0
+            self.effective_interval = min(60.0, max(self.interval, took * 4))
+            self.wake.wait(self.effective_interval)
             self.wake.clear()
 
     def poll(self):
@@ -245,9 +314,10 @@ class Collector(threading.Thread):
         if self.prev_ids is not None:
             self.events.append((now, len(ids - self.prev_ids), len(self.prev_ids - ids)))
         self.prev_ids = ids
-        while self.events and self.events[0][0] < now - 60:
+        win = max(60.0, self.effective_interval * 1.5)
+        while self.events and self.events[0][0] < now - win:
             self.events.popleft()
-        span = max(1.0, min(60.0, now - self.started))
+        span = max(1.0, min(win, now - self.started))
         rate_in = sum(e[1] for e in self.events) * 60.0 / span
         rate_out = sum(e[2] for e in self.events) * 60.0 / span
 
@@ -336,16 +406,17 @@ class LogTailer(threading.Thread):
             except OSError:
                 pass
 
-    def _record(self, kind, addr="", reason="", raw=""):
+    def _record(self, kind, addr="", reason="", raw="", ts=None):
         now = time.time()
+        ev_ts = now if ts is None else min(ts, now)
         with self.lock:
-            self.events.append((now, kind))
+            self.events.append((ev_ts, kind))
             self.totals[kind] += 1
             tag = EVENT_TAGS.get(kind)
             if tag:
-                ts = datetime.datetime.now().strftime("%H:%M:%S")
+                hhmmss = datetime.datetime.fromtimestamp(ev_ts).strftime("%H:%M:%S")
                 self.bounces.appendleft(
-                    (ts, tag, clean_one_line(addr) or "-", clean_one_line(reason), clean_one_line(raw))
+                    (hhmmss, tag, clean_one_line(addr) or "-", clean_one_line(reason), clean_one_line(raw))
                 )
             cutoff = now - 60.0
             while self.events and self.events[0][0] < cutoff:
@@ -369,6 +440,7 @@ class LogTailer(threading.Thread):
         if not line:
             return
         now = time.time()
+        log_ts = parse_log_ts(line, now)
 
         # 1. PostFWD policy / rate-limit lines
         if _RE_PFWD_LINE.search(line):
@@ -391,7 +463,7 @@ class LogTailer(threading.Thread):
             addr = rcpt or sender
             self._recent_pfwd[(sender.lower(), rcpt.lower())] = now
             self._prune_dedup(now)
-            self._record(kind, addr, reason, line)
+            self._record(kind, addr, reason, line, log_ts)
             return
 
         # 2. Standard Postfix delivery status lines
@@ -401,7 +473,7 @@ class LogTailer(threading.Thread):
             reason = m.group(2) or ""
             to_m = _RE_TO.search(line)
             addr = to_m.group(1) if to_m else ""
-            self._record(status, addr, reason, line)
+            self._record(status, addr, reason, line, log_ts)
             return
 
         # 3. Standard postfix/smtpd NOQUEUE rejects (skip if already counted via PostFWD)
@@ -415,7 +487,7 @@ class LogTailer(threading.Thread):
             if self._was_pfwd_blocked(sender, rcpt, now):
                 return
             addr = rcpt or sender
-            self._record("rejected", addr, detail, line)
+            self._record("rejected", addr, detail, line, log_ts)
 
     def snapshot(self):
         now = time.time()
@@ -454,11 +526,24 @@ class LogTailer(threading.Thread):
         else:
             self._tail_journal()
 
+    def _feed(self, f, pending):
+        """Process every complete line readable from f; return the unterminated tail."""
+        while not self.stopped.is_set():
+            chunk = f.readline()
+            if not chunk:
+                break
+            pending += chunk
+            if pending.endswith("\n"):
+                self._process_line(pending)
+                pending = ""
+        return pending
+
     def _tail_file(self):
         with self.lock:
             self.source_label = os.path.basename(self.log_file)
         inode = None
         f = None
+        pending = ""
         try:
             while not self.stopped.is_set():
                 if f is None:
@@ -476,21 +561,29 @@ class LogTailer(threading.Thread):
                         self.stopped.wait(2.0)
                         continue
 
-                line = f.readline()
-                if line:
-                    self._process_line(line)
-                    continue
+                pending = self._feed(f, pending)
 
                 try:
                     st = os.stat(self.log_file)
-                    if st.st_ino != inode or st.st_size < f.tell():
+                    rotated = st.st_ino != inode
+                    if rotated or st.st_size < f.tell():
+                        if rotated:
+                            # finish the old file (including a final unterminated line)
+                            pending = self._feed(f, pending)
+                            if pending:
+                                self._process_line(pending)
                         f.close()
                         f = None
+                        pending = ""
                         inode = st.st_ino
                         continue
                 except OSError:
+                    pending = self._feed(f, pending)
+                    if pending:
+                        self._process_line(pending)
                     f.close()
                     f = None
+                    pending = ""
                     continue
 
                 self.stopped.wait(0.25)
@@ -579,6 +672,7 @@ class UI:
         self.filter = ""
         self.marked = set()
         self.paused = False
+        self.compact = False
         self.dirty = True
         self._flash_lock = threading.Lock()
         self.flash_msg, self.flash_attr, self.flash_until = "", 0, 0
@@ -650,8 +744,7 @@ class UI:
         H, W = self.scr.getmaxyx()
         if y < 0 or y >= H or x >= W:
             return
-        if "\x00" in text or "\r" in text or "\n" in text:
-            text = text.replace("\x00", " ").replace("\r", " ").replace("\n", " ")
+        text = strip_ctrl(text)
         text = text[: max(0, W - x - (1 if y == H - 1 else 0))]
         if not text:
             return
@@ -711,13 +804,9 @@ class UI:
         s = self.scr
         s.erase()
         H, W = s.getmaxyx()
-        if H < 25 or W < 80:
-            self.put(
-                0,
-                0,
-                "pfqtop: terminal too small (%dx%d), need at least 80x25" % (W, H),
-                self.c["alert"],
-            )
+        self.compact = bool(self.args.compact) or H < 25 or W < 80
+        if W < 40 or H < 8:
+            self.put(0, 0, "pfqtop: terminal too small (%dx%d), need 40x8" % (W, H), self.c["alert"])
             s.refresh()
             return
         g, c, snap = self.g, self.c, self.snap
@@ -726,22 +815,37 @@ class UI:
         # title bar with Postfix service health badge
         with self.col.lock:
             pf_ok, pf_state = self.col.pf_ok, self.col.pf_state
+            eff = self.col.effective_interval
         left = " %s pfqtop  %s  Postfix %s " % (g["dot"], self.hostname, self.pf_version)
         badge = " UP " if pf_ok else " DOWN:%s " % pf_state
         mode = "  READ-ONLY" if self.args.readonly else ("" if self.is_root else "  (not root: actions off)")
-        right = "%severy %gs  %s " % (
+        every = "%g" % self.col.interval
+        if eff > self.col.interval + 0.5:
+            every += "->%.0f" % eff  # auto back-off on slow polls
+        right = "%severy %ss  %s " % (
             "PAUSED  " if self.paused else "",
-            self.col.interval,
+            every,
             datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         )
+        if len(left) + len(badge) + len(mode) + len(right) > W:  # narrow terminal: shorten
+            left, mode = " %s pfqtop " % g["dot"], ""
+            if len(left) + len(badge) + len(right) > W:
+                right = right[-9:]
         self.put(0, 0, " " * W, c["title"])
         self.put(0, 0, left, c["title"])
         self.put(0, len(left), badge, c["okbadge"] if pf_ok else c["alert"])
         self.put(0, len(left) + len(badge), mode, c["title"])
-        self.put(0, W - len(right), right, c["title"] | (curses.A_BLINK if self.paused else 0))
+        self.put(0, max(0, W - len(right)), right, c["title"] | (curses.A_BLINK if self.paused else 0))
 
         if snap is None:
             self.put(3, 2, "Reading mail queue (postqueue -j) ...", curses.A_BOLD)
+            self.draw_footer(H, W)
+            s.refresh()
+            return
+
+        if self.compact:
+            y_tab = self.draw_compact_summary(snap, W, now)
+            self.draw_table(y_tab, H, W)
             self.draw_footer(H, W)
             s.refresh()
             return
@@ -753,32 +857,7 @@ class UI:
         for i, (label, val, attr) in enumerate(cards):
             self.card(1, i * cw, cw, label, val, attr if val else 0)
 
-        # metrics line (row 4)
-        x = 1
-        oldest = human_age(now - snap["oldest"]) if snap["oldest"] else "-"
-        old_attr = (
-            c["red"]
-            if snap["oldest"] and now - snap["oldest"] > 86400
-            else c["yellow"]
-            if snap["oldest"] and now - snap["oldest"] > 3600
-            else c["green"]
-        )
-        for label, val, attr in (
-            ("Size", human_size(snap["size"]), 0),
-            ("Recipients", str(snap["rcpts"]), 0),
-            ("Oldest", oldest, old_attr),
-            ("Q-In", "%.1f/m" % snap["rate_in"], c["cyan"]),
-            ("Q-Out", "%.1f/m" % snap["rate_out"], c["green"]),
-            ("Poll", "%dms" % snap["poll_ms"], 0),
-        ):
-            self.put(4, x, label + " ", 0)
-            x += len(label) + 1
-            self.put(4, x, val, attr | curses.A_BOLD)
-            x += len(val)
-            if label != "Poll":
-                self.put(4, x, g["sep"], 0)
-                x += len(g["sep"])
-
+        self.draw_metrics(4, snap, now)
         # sparklines (rows 5..6)
         with self.col.lock:
             hist = list(self.col.history)
@@ -804,6 +883,55 @@ class UI:
         self.draw_table(y_top + ph, H, W)
         self.draw_footer(H, W)
         s.refresh()
+
+    def draw_metrics(self, y, snap, now):
+        c, g = self.c, self.g
+        x = 1
+        oldest = human_age(now - snap["oldest"]) if snap["oldest"] else "-"
+        old_attr = (
+            c["red"]
+            if snap["oldest"] and now - snap["oldest"] > 86400
+            else c["yellow"]
+            if snap["oldest"] and now - snap["oldest"] > 3600
+            else c["green"]
+        )
+        for label, val, attr in (
+            ("Size", human_size(snap["size"]), 0),
+            ("Recipients", str(snap["rcpts"]), 0),
+            ("Oldest", oldest, old_attr),
+            ("Q-In", "%.1f/m" % snap["rate_in"], c["cyan"]),
+            ("Q-Out", "%.1f/m" % snap["rate_out"], c["green"]),
+            ("Poll", "%dms" % snap["poll_ms"], 0),
+        ):
+            self.put(y, x, label + " ", 0)
+            x += len(label) + 1
+            self.put(y, x, val, attr | curses.A_BOLD)
+            x += len(val)
+            if label != "Poll":
+                self.put(y, x, g["sep"], 0)
+                x += len(g["sep"])
+
+    def draw_compact_summary(self, snap, W, now):
+        """Small-terminal header: queue counts, metrics and (if room) log rates. Returns table row."""
+        c, cnt = self.c, snap["counts"]
+        x = 1
+        for label, val, attr in [("TOTAL", snap["total"], 0)] + [
+            (q, cnt.get(q, 0), c[QCOLOR[q]]) for q in QUEUES
+        ]:
+            t = "%s %d" % (label, val)
+            self.put(1, x, t, (attr if val else 0) | curses.A_BOLD)
+            x += len(t) + 2
+        self.draw_metrics(2, snap, now)
+        H = self.scr.getmaxyx()[0]
+        if H < 12:
+            return 3
+        lsnap = self.tailer.snapshot()
+        r = lsnap["rates"]
+        txt = "Log/min  sent %.0f  defer %.0f  bounce %.0f  rej %.0f  pfwd %.0f  rate %.0f" % (
+            r["sent"], r["deferred"], r["bounced"], r["rejected"], r["postfwd"], r["ratelimit"],
+        )
+        self.put(3, 1, lsnap["error"] or txt, c["red"] if lsnap["error"] else 0)
+        return 4
 
     def draw_box(self, y, x, h, w, title, title_attr):
         g, dim = self.g, 0
@@ -949,6 +1077,7 @@ class UI:
         for t, a in info:
             self.put(y0, x, t, a)
             x += len(t)
+        info_end = x
 
         idw = max([10] + [len(m["id"]) for m in self.view[:500]])
         fixed = 2 + idw + 1 + 8 + 1 + 7 + 1 + 7 + 1
@@ -1013,7 +1142,8 @@ class UI:
 
         if len(self.view) > rows and rows > 0:
             pct = "%d-%d/%d" % (self.top + 1, min(len(self.view), self.top + rows), len(self.view))
-            self.put(y0, W - len(pct) - 1, pct, 0)
+            if info_end < W - len(pct) - 2:
+                self.put(y0, W - len(pct) - 1, pct, 0)
 
     def fit(self, text, w):
         if w <= 0:
@@ -1282,7 +1412,7 @@ class UI:
             ("/", "search id, sender, recipients and reason (live; Esc cancels, empty clears)"),
             ("s / o", "cycle sort field (age, size, sender, recipient, queue) / reverse order"),
             ("p", "pause / resume updates"),
-            ("+ / -", "slower / faster refresh"),
+            ("+ / -", "slower / faster refresh (slow polls back off automatically)"),
             ("R", "refresh now"),
             ("Selection", None),
             ("Space", "mark / unmark message"),
@@ -1416,7 +1546,7 @@ class UI:
 
     def handle(self, ch):
         H, _ = self.scr.getmaxyx()
-        page = max(1, H - 23)
+        page = max(1, H - (8 if self.compact else 23))
         if ch in (ord("q"), ord("Q")):
             return False
         elif ch in (curses.KEY_DOWN, ord("j")):
@@ -1496,13 +1626,70 @@ class UI:
 
 # -------------------------------------------------------------------- once --
 
-def print_once(col):
+STATUS_NAMES = ("OK", "WARNING", "CRITICAL", "UNKNOWN")
+METRIC_LABELS = {"total": "total", "deferred": "deferred", "oldest": "oldest age (s)"}
+
+
+def queue_metrics(s, now):
+    return {
+        "total": s["total"],
+        "deferred": s["counts"].get("deferred", 0),
+        "oldest": int(now - s["oldest"]) if s["oldest"] else 0,
+    }
+
+
+def evaluate(s, now, limits):
+    """Nagios-style evaluation. limits: {metric: (warn, crit)}. Returns (level, [alert text])."""
+    level, alerts = 0, []
+    if not s["pf_ok"]:
+        level = 2
+        alerts.append("postfix is %s" % s["pf_state"])
+    for key, val in queue_metrics(s, now).items():
+        warn, crit = limits.get(key, (None, None))
+        if crit is not None and val >= crit:
+            level = 2
+            alerts.append("%s %d >= %d" % (METRIC_LABELS[key], val, crit))
+        elif warn is not None and val >= warn:
+            level = max(level, 1)
+            alerts.append("%s %d >= %d" % (METRIC_LABELS[key], val, warn))
+    return level, alerts
+
+
+def print_once(col, as_json=False, limits=None):
+    limits = limits or {}
     col.poll()
     if col.error:
-        print(col.error, file=sys.stderr)
-        return 2
+        if as_json:
+            print(json.dumps({"status": "UNKNOWN", "error": col.error}))
+        else:
+            print(col.error, file=sys.stderr)
+        return 3
     s = col.snap
     now = time.time()
+    level, alerts = evaluate(s, now, limits)
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "status": STATUS_NAMES[level],
+                    "alerts": alerts,
+                    "host": socket.getfqdn(),
+                    "time": datetime.datetime.now().isoformat(timespec="seconds"),
+                    "postfix": {"ok": s["pf_ok"], "state": s["pf_state"]},
+                    "total": s["total"],
+                    "size_bytes": s["size"],
+                    "recipients": s["rcpts"],
+                    "queues": {q: s["counts"].get(q, 0) for q in QUEUES},
+                    "oldest_age_s": queue_metrics(s, now)["oldest"],
+                    "top_domains": dict(s["domains"]),
+                    "top_senders": dict(s["senders"]),
+                    "top_reasons": dict(s["reasons"]),
+                }
+            )
+        )
+        return level
+    if limits or level:
+        print("%s%s" % (STATUS_NAMES[level], (": " + "; ".join(alerts)) if alerts else ""))
     print(
         "Postfix (%s) queue on %s at %s"
         % (s["pf_state"], socket.getfqdn(), datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
@@ -1522,7 +1709,7 @@ def print_once(col):
             print("\n" + title + ":")
             for name, n in items[:5]:
                 print("  %6d  %s" % (n, name))
-    return 0
+    return level
 
 
 def main():
@@ -1530,7 +1717,17 @@ def main():
     ap.add_argument("-i", "--interval", type=float, default=2.0, help="refresh interval in seconds (default 2)")
     ap.add_argument("--readonly", action="store_true", help="disable all queue-changing actions")
     ap.add_argument("--ascii", action="store_true", help="use plain ASCII instead of Unicode box/graph characters")
+    ap.add_argument("--compact", action="store_true", help="compact layout (also used automatically below 80x25)")
     ap.add_argument("--once", action="store_true", help="print a one-shot text summary and exit")
+    chk = ap.add_argument_group("--once options (exit code 0 OK, 1 WARNING, 2 CRITICAL, 3 UNKNOWN)")
+    chk.add_argument("--json", action="store_true", help="print the summary as JSON")
+    for metric, kind in (("total", int), ("deferred", int), ("oldest", parse_age)):
+        hint = " (e.g. 30m, 2h, 1d)" if metric == "oldest" else ""
+        for level in ("warn", "crit"):
+            chk.add_argument(
+                "--%s-%s" % (level, metric), type=kind, metavar="N" if kind is int else "AGE",
+                help="%s when %s >= N%s" % (level.upper(), metric, hint),
+            )
     ap.add_argument(
         "--log-source",
         choices=("auto", "file", "journal", "off"),
@@ -1541,12 +1738,20 @@ def main():
     ap.add_argument("--version", action="version", version="pfqtop " + VERSION)
     args = ap.parse_args()
 
+    limits = {
+        m: (getattr(args, "warn_" + m), getattr(args, "crit_" + m))
+        for m in ("total", "deferred", "oldest")
+        if getattr(args, "warn_" + m) is not None or getattr(args, "crit_" + m) is not None
+    }
+    if (args.json or limits) and not args.once:
+        ap.error("--json and --warn-*/--crit-* require --once")
+
     locale.setlocale(locale.LC_ALL, "")
     utf8 = (not args.ascii) and "utf" in (locale.getpreferredencoding(False) or "").lower()
     col = Collector(max(0.5, args.interval))
 
     if args.once:
-        sys.exit(print_once(col))
+        sys.exit(print_once(col, args.json, limits))
     if not sys.stdout.isatty():
         sys.exit("pfqtop: needs an interactive terminal (use --once for plain output)")
 
