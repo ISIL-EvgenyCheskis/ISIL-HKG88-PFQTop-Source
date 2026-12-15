@@ -279,8 +279,10 @@ class Collector(threading.Thread):
                     self.error = "collector: %s: %s" % (type(e).__name__, e)
             # Back off when a poll takes a large share of the interval (huge queues).
             took = time.time() - t0
-            self.effective_interval = min(60.0, max(self.interval, took * 4))
-            self.wake.wait(self.effective_interval)
+            with self.lock:
+                self.effective_interval = min(60.0, max(self.interval, took * 4))
+                wait = self.effective_interval
+            self.wake.wait(wait)
             self.wake.clear()
 
     def poll(self):
@@ -1131,7 +1133,7 @@ class UI:
                 (human_size(m["size"]).rjust(7), 0),
                 (self.fit(m["sender"], fw), 0),
                 (self.fit(to, tw), 0),
-                (self.fit(reason, rw), 0 if not sel else 0),
+                (self.fit(reason, rw), 0),
             ]
             if sel:
                 self.put(y, 0, " " * W, base)
